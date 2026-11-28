@@ -1,6 +1,6 @@
 // The note record exactly as it lives in IndexedDB and travels to the server.
 
-import type { EncBlob, WrappedNoteKey } from "../lib/crypto";
+import type { EncBlob } from "../lib/crypto";
 
 export type SyncStatus = "synced" | "pending_update";
 
@@ -22,14 +22,22 @@ export interface Note {
   role?: NoteRole;
   /** Users the note is shared with (lets shared notes show up in the list). */
   collaborator_ids?: string[];
-  /** End-to-end encrypted: title/content are empty, the text is ciphertext. */
+  /** "anyone" = any signed-in user with the link can open the note. */
+  link_access?: "restricted" | "anyone";
+  /**
+   * End-to-end encrypted: title/content are empty, the text is ciphertext
+   * under a key derived from the owner's PIN-protected identity key. Only
+   * unshared notes can be encrypted.
+   */
   is_encrypted?: boolean;
   key_version?: number;
   /** Encrypted { title, text } for lists; readable once the PIN is entered. */
   enc_preview?: EncBlob | null;
-  /** This user's wrapped copy of the note key (lets lists decrypt offline). */
-  enc_key?: WrappedNoteKey | null;
 }
+
+/** Shared with someone, or open to anyone with the link. */
+export const isSharedNote = (note: Pick<Note, "collaborator_ids" | "link_access">) =>
+  !!note.collaborator_ids?.length || note.link_access === "anyone";
 
 /** Row of the `meta` key/value table. */
 export interface MetaEntry<T = unknown> {

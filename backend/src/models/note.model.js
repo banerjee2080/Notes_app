@@ -88,12 +88,14 @@ const noteSchema = new mongoose.Schema(
     },
     // ---- End-to-end encryption (see controllers/encryption.controller.js) ----
     // When set, title/content/ydoc are empty: the text only exists as
-    // ciphertext under a per-note key (NK) the server never sees.
+    // ciphertext under a key derived from the owner's identity key, which
+    // the server never sees. Only unshared notes can be encrypted.
     is_encrypted: {
       type: Boolean,
       default: false,
     },
-    // Bumped every time the note key is replaced (someone lost access).
+    // 1 for an encrypted note; bumped once when a note from the old
+    // per-member scheme is moved to the owner's derived key.
     key_version: {
       type: Number,
       default: 0,
@@ -114,16 +116,12 @@ const noteSchema = new mongoose.Schema(
       type: encBlobSchema,
       default: null,
     },
-    // NK wrapped (ECIES, P-256) for each member's public key.
+    // Legacy: notes encrypted before the owner-key scheme had a random note
+    // key, wrapped (ECIES, P-256) per member. Emptied when the owner's
+    // browser migrates the note; new notes never have any.
     enc_keys: {
       type: [wrappedKeySchema],
       default: [],
-    },
-    // Someone lost access since the key was last replaced; the next owner or
-    // admin to open the note replaces it.
-    needs_rotation: {
-      type: Boolean,
-      default: false,
     },
     ydoc: {
       type: Buffer,

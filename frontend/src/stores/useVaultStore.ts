@@ -6,21 +6,21 @@ import {
   PBKDF2_ITERATIONS,
   createIdentity,
   deriveAuthKey,
+  deriveNoteKey,
   derivePinSecret,
   deriveWrapKey,
   fromB64,
   randomBytes,
   toB64,
   unwrapIdentity,
-  unwrapNoteKey,
   type WrappedBlob,
-  type WrappedNoteKey,
 } from "../lib/crypto";
 
 // The PIN vault in the browser. Holds the unlocked private key (never
-// exportable) and the note keys opened with it - in memory only, unless the
-// user ticks "keep unlocked": then the private key CryptoKey itself is stored
-// in IndexedDB (browsers store it without ever exposing its bytes) for 7 days.
+// exportable) - in memory only, unless the user ticks "keep unlocked": then
+// the private key CryptoKey itself is stored in IndexedDB (browsers store it
+// without ever exposing its bytes) for 7 days. Note keys are derived from it
+// on demand and never stored.
 
 export type VaultStatus = "unknown" | "none" | "locked" | "unlocked";
 
@@ -50,8 +50,6 @@ interface VaultState {
   status: VaultStatus;
   privateKey: CryptoKey | null;
   publicKey: string | null;
-  /** "<noteId>:<version>" → note key. */
-  noteKeys: Map<string, CryptoKey>;
 
   /** Load the vault state for this user (and a remembered key, if any). */
   refresh: (userId: string | undefined) => Promise<void>;
@@ -60,10 +58,8 @@ interface VaultState {
   lock: () => Promise<void>;
   /** Forgot PIN: needs a verificationToken from the "vault_reset" OTP. */
   reset: (verificationToken: string) => Promise<UnlockResult>;
-  /** The note key for a wrapped copy, unwrapping (and caching) it if needed. */
-  openNoteKey: (noteId: string, wrapped: WrappedNoteKey) => Promise<CryptoKey | null>;
-  cachedNoteKey: (noteId: string, version: number) => CryptoKey | null;
-  rememberNoteKey: (noteId: string, version: number, key: CryptoKey) => void;
+  /** The key for one of this user's own notes; null while the vault is locked. */
+  noteKey: (noteId: string) => Promise<CryptoKey | null>;
 }
 
 const failure = (e: unknown, fallback: string): UnlockResult => {
@@ -94,11 +90,10 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
   status: "unknown",
   privateKey: null,
   publicKey: null,
-  noteKeys: new Map(),
 
   refresh: async (userId) => {
     if (!userId) {
-      set({ userId: null, status: "unknown", privateKey: null, publicKey: null, noteKeys: new Map() });
+      set({ userId: null, status: "unknown", privateKey: null, publicKey: null });
       return;
     }
     if (get().userId === userId && get().status === "unlocked") return;
@@ -185,7 +180,6 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
     set({
       status: get().status === "unlocked" ? "locked" : get().status,
       privateKey: null,
-      noteKeys: new Map(),
     });
   },
 
@@ -194,32 +188,15 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
     try {
       await api.post("/vault/reset", { verificationToken });
       if (userId) await forget(userId);
-      set({ status: "none", privateKey: null, publicKey: null, noteKeys: new Map() });
+      set({ status: "none", privateKey: null, publicKey: null });
       return { ok: true };
     } catch (e) {
       return failure(e, "Could not reset the PIN");
     }
   },
 
-  openNoteKey: async (noteId, wrapped) => {
-    const cached = get().cachedNoteKey(noteId, wrapped.v);
-    if (cached) return cached;
-    const privateKey = get().privateKey;
-    if (!privateKey) return null;
-    try {
-      const key = await unwrapNoteKey(wrapped, privateKey, noteId);
-      get().rememberNoteKey(noteId, wrapped.v, key);
-      return key;
-    } catch {
-      return null; // wrapped for an older key pair (PIN was reset)
-    }
-  },
-
-  cachedNoteKey: (noteId, version) => get().noteKeys.get(`${noteId}:${version}`) ?? null,
-
-  rememberNoteKey: (noteId, version, key) => {
-    const next = new Map(get().noteKeys);
-    next.set(`${noteId}:${version}`, key);
-    set({ noteKeys: next });
+  noteKey: async (noteId) => {
+    const { privateKey, publicKey } = get();
+    return privateKey && publicKey ? deriveNoteKey(privateKey, publicKey, noteId) : null;
   },
 }));

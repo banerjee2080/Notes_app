@@ -170,9 +170,9 @@ export const unlockVault = async (req, res) => {
 };
 
 // POST /api/vault/reset  body: { verificationToken } (OTP purpose "vault_reset")
-// Forgot the PIN: deletes the vault. Note keys wrapped for the old key pair are
-// dropped too; an owner/admin of a shared note re-shares the key the next time
-// they open it. Notes only you could read are lost - that's the point of E2E.
+// Forgot the PIN: deletes the vault, and with it the identity key the user's
+// encrypted notes were encrypted with. Those notes are lost - that's the
+// point of E2E. (Wrapped keys from the old per-member scheme are dropped too.)
 export const resetVault = async (req, res) => {
   const { verificationToken } = req.body ?? {};
   try {

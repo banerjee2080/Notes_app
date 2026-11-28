@@ -6,13 +6,14 @@
 //   identity key pair (ECDH P-256): public half on the server in the clear,
 //   private half on the server wrapped with wrapKey.
 //
-//   note key NK (AES-GCM 256, random per note): encrypts the note's Yjs
-//   updates, snapshots and preview. Wrapped for every member with ECIES:
-//   ephemeral ECDH + HKDF + AES-GCM, so only that member's private key opens it.
+//   note key (AES-GCM 256): derived from the owner's private key and the note
+//   id, so it is never stored or sent anywhere - unlocking the PIN is all it
+//   takes. It encrypts the note's Yjs updates, snapshots and preview. Nobody
+//   else can derive it, which is why an encrypted note can't be shared.
 //
 // Every ciphertext is bound to where it belongs through AES-GCM's
 // additional data ("note|<id>|<version>|<kind>"), so the server can't move a
-// blob from one note, key version or purpose to another.
+// blob from one note or purpose to another.
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -36,12 +37,6 @@ export const fromB64 = (b64: string): Uint8Array<ArrayBuffer> => {
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 };
-
-// URL-safe variant for the #k=... fragment of share links.
-export const toB64Url = (bytes: ArrayBuffer | Uint8Array) =>
-  toB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-export const fromB64Url = (s: string) =>
-  fromB64(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
 
 export const randomBytes = (n: number) => globalThis.crypto.getRandomValues(new Uint8Array(n));
 
@@ -115,16 +110,29 @@ const importPublic = (rawB64: string) =>
   subtle.importKey("raw", fromB64(rawB64), ECDH, true, []);
 
 // ---------- note keys ----------
-export const newNoteKey = () =>
-  subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+const hkdfAesKey = async (shared: ArrayBuffer, info: string) =>
+  subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: enc.encode(info) },
+    await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]),
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
 
-export const exportNoteKey = async (key: CryptoKey) =>
-  new Uint8Array(await subtle.exportKey("raw", key));
+/**
+ * The key for one of the owner's notes. ECDH of the owner's private key with
+ * their own public key gives a secret only the private key can produce; HKDF
+ * turns it into a separate AES key per note.
+ */
+export const deriveNoteKey = async (privateKey: CryptoKey, publicKeyB64: string, noteId: string) =>
+  hkdfAesKey(
+    await subtle.deriveBits({ name: "ECDH", public: await importPublic(publicKeyB64) }, privateKey, 256),
+    `notejs-owner-note-key|${noteId}`,
+  );
 
-export const importNoteKey = (raw: Uint8Array<ArrayBuffer>) =>
-  subtle.importKey("raw", raw, "AES-GCM", true, ["encrypt", "decrypt"]);
-
-/** A note key wrapped for one member (ECIES). */
+// Legacy: notes encrypted before keys were derived had a random note key,
+// wrapped for each member (ECIES). Only needed to open such a note once, so
+// the owner's browser can move it to the derived key (see useEncryptedNote).
 export interface WrappedNoteKey {
   v: number;
   epk: string; // ephemeral public key
@@ -132,42 +140,13 @@ export interface WrappedNoteKey {
   ct: string;
 }
 
-const wrapInfo = (noteId: string, v: number) => enc.encode(`notejs-note-key|${noteId}|${v}`);
-
-const eciesKey = async (privateKey: CryptoKey, publicKey: CryptoKey, noteId: string, v: number) => {
-  const shared = await subtle.deriveBits({ name: "ECDH", public: publicKey }, privateKey, 256);
-  const hkdf = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-  return subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: wrapInfo(noteId, v) },
-    hkdf,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"],
+export const unwrapLegacyNoteKey = async (wrapped: WrappedNoteKey, privateKey: CryptoKey, noteId: string) => {
+  const k = await hkdfAesKey(
+    await subtle.deriveBits({ name: "ECDH", public: await importPublic(wrapped.epk) }, privateKey, 256),
+    `notejs-note-key|${noteId}|${wrapped.v}`,
   );
-};
-
-export const wrapNoteKey = async (
-  noteKey: CryptoKey,
-  memberPublicKeyB64: string,
-  noteId: string,
-  v: number,
-): Promise<WrappedNoteKey> => {
-  const eph = (await subtle.generateKey(ECDH, true, ["deriveBits"])) as CryptoKeyPair;
-  const k = await eciesKey(eph.privateKey, await importPublic(memberPublicKeyB64), noteId, v);
-  const iv = randomBytes(12);
-  const ct = await subtle.encrypt({ name: "AES-GCM", iv }, k, await exportNoteKey(noteKey));
-  return {
-    v,
-    epk: toB64(await subtle.exportKey("raw", eph.publicKey)),
-    iv: toB64(iv),
-    ct: toB64(ct),
-  };
-};
-
-export const unwrapNoteKey = async (wrapped: WrappedNoteKey, privateKey: CryptoKey, noteId: string) => {
-  const k = await eciesKey(privateKey, await importPublic(wrapped.epk), noteId, wrapped.v);
   const raw = await subtle.decrypt({ name: "AES-GCM", iv: fromB64(wrapped.iv) }, k, fromB64(wrapped.ct));
-  return importNoteKey(new Uint8Array(raw));
+  return subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
 };
 
 // ---------- content ----------

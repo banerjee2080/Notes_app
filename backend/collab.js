@@ -208,7 +208,7 @@ async function handleStateless(connection, document, raw) {
   const manager = ctx.role === "owner" || ctx.role === "admin";
 
   // A manager tells everyone on the note to re-read it (encryption was just
-  // turned on, or the key was replaced). Carries no data.
+  // turned on, removed, or moved to a new key). Carries no data.
   if (msg.t === "encrypted" || msg.t === "rekeyed") {
     if (manager) document.broadcastStateless(JSON.stringify({ t: msg.t }));
     return;

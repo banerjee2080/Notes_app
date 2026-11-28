@@ -60,6 +60,9 @@ const runSync = async (userId: string): Promise<boolean> => {
     // copy (y-indexeddb) has to go. Done after the transaction - deleting a
     // database isn't a Dexie operation and would end the transaction early.
     const nowEncrypted: string[] = [];
+    // ...and the other way round: encryption removed, so the encrypted
+    // offline copy is stale.
+    const nowPlain: string[] = [];
 
     await localDB.transaction("rw", localDB.notes, localDB.meta, async () => {
       // Apply server changes, unless this device holds a newer unsent edit
@@ -73,6 +76,9 @@ const runSync = async (userId: string): Promise<boolean> => {
         if (localHasNewerPendingEdit) continue;
         if (serverNote.is_encrypted && localNote && !localNote.is_encrypted) {
           nowEncrypted.push(serverNote.id);
+        }
+        if (!serverNote.is_encrypted && localNote?.is_encrypted) {
+          nowPlain.push(serverNote.id);
         }
 
         await localDB.notes.put({ ...serverNote, sync_status: "synced" });
@@ -97,6 +103,7 @@ const runSync = async (userId: string): Promise<boolean> => {
     });
 
     await Promise.all(nowEncrypted.map((id) => deleteCollabCache(id)));
+    await localDB.encDocs.bulkDelete(nowPlain);
 
     console.log("Sync complete at", timestamp);
     return true;

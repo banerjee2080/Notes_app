@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import toast from "react-hot-toast";
-import { ArrowLeftIcon, LockIcon, LogOutIcon, ShieldCheckIcon, Trash2Icon, UsersIcon } from "lucide-react";
+import { ArrowLeftIcon, LockIcon, LockOpenIcon, LogOutIcon, ShieldCheckIcon, Trash2Icon, UsersIcon } from "lucide-react";
 import ConfirmModal from "../components/ConfirmModal";
 import CollabEditor from "../components/CollabEditor";
-import ShareDialog from "../components/ShareDialog";
+import ShareDialog, { type SharingSummary } from "../components/ShareDialog";
 import PinDialog from "../components/PinDialog";
 import CodeWindow from "../components/ui/CodeWindow";
 import EditorFooter from "../components/ui/EditorFooter";
@@ -21,7 +21,7 @@ import { useCollabNote } from "../hooks/useCollabNote";
 import { useEncryptedNote } from "../hooks/useEncryptedNote";
 import { localDB } from "../lib/db";
 import { deleteCollabCache } from "../lib/collabCache";
-import { enableEncryption } from "../lib/noteKeys";
+import { disableEncryption, enableEncryption } from "../lib/encryptedNotes";
 import { useVaultStore } from "../stores/useVaultStore";
 import api from "../lib/axios";
 import { useAuthStore } from "../stores/useAuthStore";
@@ -29,7 +29,7 @@ import { triggerSync } from "../lib/syncEngine";
 import { sanitizeHtml } from "../lib/sanitize";
 import { errorMessage } from "../lib/errors";
 import { userIdOf } from "../types/user";
-import type { Note } from "../types/notes";
+import { isSharedNote, type Note } from "../types/notes";
 import { useMathHtml } from "../lib/math/katex";
 import { useCopy, useVoice } from "../lib/voice";
 import { Remark } from "../components/ui/Themed";
@@ -64,7 +64,8 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
   const mirrorTimer = useRef<number | undefined>(undefined);
 
   // Plaintext notes sync through Hocuspocus as before; end-to-end encrypted
-  // ones through useEncryptedNote (ciphertext only). Exactly one is active.
+  // ones (the owner's private, unshared notes) through useEncryptedNote
+  // (ciphertext only). Exactly one is active.
   const encrypted = !!note?.is_encrypted;
   const plain = useCollabNote(note && !encrypted ? id : "", {
     onEncrypted: () => {
@@ -72,13 +73,22 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
       void reloadNoteRef.current();
     },
   });
-  const secure = useEncryptedNote(id, { enabled: encrypted, cachedKey: note?.enc_key, myUserId: myId });
+  const secure = useEncryptedNote(id, {
+    enabled: encrypted,
+    onDecrypted: () => {
+      toast("This note is no longer encrypted", { icon: "🔓" });
+      void reloadNoteRef.current();
+    },
+  });
   const { session, status, seeded, role, accessLost } = encrypted ? secure : plain;
   const vaultStatus = useVaultStore((s) => s.status);
   const lockVault = useVaultStore((s) => s.lock);
   const [pinOpen, setPinOpen] = useState(false);
   const [afterUnlock, setAfterUnlock] = useState<(() => void) | null>(null);
   const [isEncryptConfirmOpen, setIsEncryptConfirmOpen] = useState(false);
+  // Removing the encryption, asked for directly ("plain") or because the
+  // owner pressed share: an encrypted note has to be decrypted first.
+  const [decryptFor, setDecryptFor] = useState<"plain" | "share" | null>(null);
   const sessionRef = useRef(session);
   useEffect(() => {
     sessionRef.current = session;
@@ -88,7 +98,8 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
   // Live ticket first, then what /sync last said, then a fallback for old rows.
   const effectiveRole = role ?? note?.role ?? (isOwner ? "owner" : "viewer");
   const canEdit = seeded && effectiveRole !== "viewer" && (!encrypted || secure.keyState === "ready");
-  const isManager = effectiveRole === "owner" || effectiveRole === "admin";
+  // Encryption is for private notes only: the key is the owner's alone.
+  const shared = !!note && isSharedNote(note);
   const caretUser = useMemo(
     () => ({ name: authUser?.fullName ?? "Anonymous", color: colorFor(myId) }),
     [authUser?.fullName, myId],
@@ -216,13 +227,15 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
     }
   }, [accessLost, note, isOwner, id, myId, navigate]);
 
-  // Reload this note's row from the server (it just became encrypted).
+  // Reload this note's row from the server (its encryption was just turned
+  // on or off). The offline copy kept for the other mode must go.
   const reloadNote = useCallback(async () => {
     try {
       const { data } = await api.post<{ note: Omit<Note, "sync_status"> }>(`/notes/${id}/open`);
       const fresh: Note = { ...data.note, sync_status: "synced" };
       await localDB.notes.put(fresh);
-      await deleteCollabCache(id); // the plaintext offline copy must go
+      if (fresh.is_encrypted) await deleteCollabCache(id);
+      else await localDB.encDocs.delete(id);
       setNote(fresh);
     } catch (e) {
       console.error("Could not reload the note", e);
@@ -246,30 +259,85 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
     if (!live || !seeded) return;
     const toastId = toast.loading("Encrypting…");
     try {
-      const { noteKey, version, withoutPin } = await enableEncryption(id, live.ydoc);
-      useVaultStore.getState().rememberNoteKey(id, version, noteKey);
-      // Tell everyone still on the plaintext channel to re-open the note.
+      const key = await useVaultStore.getState().noteKey(id);
+      if (!key) throw new Error("Enter your PIN first");
+      await enableEncryption(id, live.ydoc, key);
+      // This user's other devices still on the plaintext channel re-open the note.
       live.provider?.sendStateless(JSON.stringify({ t: "encrypted" }));
       const updated: Note = {
         ...note!,
         is_encrypted: true,
-        key_version: version,
+        key_version: 1,
         title: "",
         content: "",
         enc_preview: null,
-        enc_key: null,
       };
       await localDB.notes.put(updated);
       await deleteCollabCache(id);
       setNote(updated);
       toast.success("Note encrypted end-to-end", { id: toastId });
-      if (withoutPin.length) {
-        toast(`${withoutPin.join(", ")} must set up a PIN to keep reading it`, { icon: "⚠️" });
-      }
     } catch (e) {
       toast.error(errorMessage(e, "Could not encrypt the note"), { id: toastId });
     }
   };
+
+  // Hands the decrypted note back to the server as a normal note. Returns
+  // whether it worked.
+  const decryptNote = async () => {
+    const live = sessionRef.current;
+    if (!encrypted || !live || !seeded || secure.keyState !== "ready") {
+      if (secure.keyState === "need-vault") setPinOpen(true);
+      toast.error("Unlock the note first, then try again");
+      return false;
+    }
+    const toastId = toast.loading("Removing the encryption…");
+    try {
+      await disableEncryption(id, live.ydoc);
+      await secure.release();
+      await reloadNote();
+      toast.success("Encryption removed", { id: toastId });
+      return true;
+    } catch (e) {
+      toast.error(errorMessage(e, "Could not remove the encryption"), { id: toastId });
+      return false;
+    }
+  };
+
+  const confirmDecrypt = async () => {
+    const thenShare = decryptFor === "share";
+    if ((await decryptNote()) && thenShare) setIsShareOpen(true);
+  };
+
+  // A shared note that was encrypted under the old per-member scheme: shared
+  // notes aren't encrypted anymore, so the owner's browser removes it.
+  const decryptNoteRef = useRef(decryptNote);
+  useEffect(() => {
+    decryptNoteRef.current = decryptNote;
+  });
+  useEffect(() => {
+    if (!secure.legacyShared || !seeded) return;
+    toast("Shared notes are no longer encrypted. Removing this note's encryption…", { icon: "🔓" });
+    void decryptNoteRef.current();
+  }, [secure.legacyShared, seeded]);
+
+  // Sharing is for normal notes: the owner of an encrypted one removes the
+  // encryption first.
+  const requestShare = () => {
+    if (encrypted && isOwner) setDecryptFor("share");
+    else setIsShareOpen(true);
+  };
+
+  // The share dialog changed who has access: keep this note's row in step,
+  // so the encrypt button goes away as soon as the note is shared.
+  const onSharingChange = useCallback(
+    (summary: SharingSummary) => {
+      setNote((prev) => (prev ? { ...prev, ...summary } : prev));
+      localDB.notes
+        .update(id, { collaborator_ids: summary.collaborator_ids, link_access: summary.link_access })
+        .catch(() => {});
+    },
+    [id],
+  );
 
   const changeTitle = (value: string) => {
     session?.ydoc.getMap("meta").set("title", value);
@@ -365,22 +433,37 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
                 <span className="hidden sm:inline">{t({ js: "cd ..", common: "Back" })}</span>
               </Link>
               {encrypted ? (
-                <button
-                  type="button"
-                  onClick={() => lockVault()}
-                  title="Lock: forget the decryption keys on this device"
-                  className="ide-btn ide-btn-ghost !py-1 !px-2 text-xs"
-                >
-                  <LockIcon className="size-3.5" />
-                  <span className="hidden sm:inline">{t({ js: "lock", common: "Lock" })}</span>
-                </button>
+                <>
+                  {isOwner && (
+                    <button
+                      type="button"
+                      onClick={() => setDecryptFor("plain")}
+                      title="Remove the encryption: turns this back into a normal note that can be shared"
+                      className="ide-btn ide-btn-ghost !py-1 !px-2 text-xs"
+                    >
+                      <LockOpenIcon className="size-3.5" />
+                      <span className="hidden sm:inline">{t({ js: "decrypt", common: "Decrypt", pythagoras: "Unseal" })}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => lockVault()}
+                    title="Lock: forget the decryption key on this device"
+                    className="ide-btn ide-btn-ghost !py-1 !px-2 text-xs"
+                  >
+                    <LockIcon className="size-3.5" />
+                    <span className="hidden sm:inline">{t({ js: "lock", common: "Lock" })}</span>
+                  </button>
+                </>
               ) : (
-                isManager &&
+                // Only the owner's unshared notes can be encrypted.
+                isOwner &&
+                !shared &&
                 seeded && (
                   <button
                     type="button"
                     onClick={() => withVault(() => setIsEncryptConfirmOpen(true))}
-                    title="Encrypt end-to-end: only people on this note can read it, not the server"
+                    title="Encrypt end-to-end: only you can read it, not the server"
                     className="ide-btn ide-btn-ghost !py-1 !px-2 text-xs"
                   >
                     <ShieldCheckIcon className="size-3.5" />
@@ -390,7 +473,7 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
               )}
               <button
                 type="button"
-                onClick={() => setIsShareOpen(true)}
+                onClick={requestShare}
                 title="Share note"
                 className="ide-btn ide-btn-ghost !py-1 !px-2 text-xs"
               >
@@ -461,7 +544,7 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
                 {secure.keyState === "need-vault" ? (
                   <>
                     <p className="text-sm">
-                      {t({ js: "This note is end-to-end encrypted.", common: "This note is end-to-end encrypted.", pythagoras: "This proposition is sealed: only its circle can read it." })}
+                      {t({ js: "This note is end-to-end encrypted.", common: "This note is end-to-end encrypted.", pythagoras: "This proposition is sealed: only its author can read it." })}
                     </p>
                     <button type="button" className="ide-btn ide-btn-primary" onClick={() => setPinOpen(true)}>
                       {vaultStatus === "none"
@@ -472,7 +555,9 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
                 ) : secure.keyState === "no-key" ? (
                   <p className="text-sm tok-com">
                     <Remark>
-                      You don't have this note's key yet. Open it from a share link that includes the key, or ask an owner or admin to open the note; their browser shares it with you.
+                      {isOwner
+                        ? "This note was encrypted with a key you no longer have: the PIN was reset after it was encrypted, so it can't be read anymore."
+                        : "This note is still encrypted. Its owner has to open it once to remove the encryption before you can read it."}
                     </Remark>
                   </p>
                 ) : (
@@ -517,8 +602,7 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
         <ShareDialog
           noteId={id}
           onClose={() => setIsShareOpen(false)}
-          noteKey={encrypted ? secure.noteKey : null}
-          onRotateKey={secure.rotate}
+          onSharingChange={onSharingChange}
         />
       )}
 
@@ -537,8 +621,26 @@ const NotePage = ({ isModal }: { isModal?: boolean }) => {
         onClose={() => setIsEncryptConfirmOpen(false)}
         onConfirm={encryptNote}
         title={t({ js: "Encrypt Note", common: "Encrypt this note?", pythagoras: "Seal this proposition?" })}
-        message="The text is encrypted in your browser and the server's readable copy is deleted. Only people on this note who have a PIN can read it. Live cursors are turned off and images stay unencrypted. Continue?"
+        message="The text is encrypted in your browser with your PIN-protected key and the server's readable copy is deleted. Only you can read it, and it can't be shared while it's encrypted. Images stay unencrypted. If you reset your PIN, the note is lost. Continue?"
         confirmText={t({ js: "Encrypt", common: "Encrypt", pythagoras: "Seal it" })}
+        isDestructive={false}
+      />
+
+      <ConfirmModal
+        isOpen={decryptFor !== null}
+        onClose={() => setDecryptFor(null)}
+        onConfirm={confirmDecrypt}
+        title={
+          decryptFor === "share"
+            ? t({ js: "Decrypt Note To Share", common: "Remove the encryption to share?" })
+            : t({ js: "Decrypt Note", common: "Remove the encryption?", pythagoras: "Unseal this proposition?" })
+        }
+        message={
+          (decryptFor === "share" ? "Encrypted notes are private to you and can't be shared. " : "") +
+          "Removing the encryption stores this note on the server in readable form, like any other note." +
+          (decryptFor === "share" ? " Remove it and continue to sharing?" : " Continue?")
+        }
+        confirmText={t({ js: "Decrypt", common: "Remove encryption", pythagoras: "Unseal it" })}
         isDestructive={false}
       />
 

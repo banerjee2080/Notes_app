@@ -22,7 +22,7 @@
 
 - **Works offline, syncs later.** Every change is written to IndexedDB first, so the app opens and edits with no connection and catches up on its own.
 - **Edit together, live.** Notes are shared Yjs documents: several people type in the same note at once and see each other's cursors.
-- **Private when it matters.** Any note can be end-to-end encrypted in the browser; the server then only ever stores ciphertext.
+- **Private when it matters.** Any note you haven't shared can be end-to-end encrypted in the browser; the server then only ever stores ciphertext.
 - **Code that runs.** Code blocks open in a real editor that formats, lints and runs C, C++, Java, Go, Python, JavaScript and TypeScript, compiled to WebAssembly in the browser, offline.
 - **Math by keyboard.** Write LaTeX, or type equations visually (`a/b`, `sqrt`, `x^2`) without knowing LaTeX.
 - **Three themes, one layout.** Common, JavaScript and Pythagoras, each in light and dark.
@@ -54,13 +54,15 @@
 
 ### 🔐 Security & privacy
 
-- **End-to-end encryption, per note**, using only the browser's WebCrypto:
+- **End-to-end encryption for private notes**, using only the browser's WebCrypto:
   - A 6-digit PIN is stretched with PBKDF2 (600,000 iterations) and HKDF into keys that never leave the device.
   - Each user has an ECDH P-256 identity key; its private half is stored on the server only in wrapped (encrypted) form.
-  - Each encrypted note has its own random AES-GCM 256 key, wrapped separately for every member, so only people on the note can read it.
+  - A note's AES-GCM 256 key is **derived from the owner's private key** (ECDH with their own public key, then HKDF with the note id). Nothing is stored or sent for it: entering the PIN unlocks every encrypted note you own.
   - Every ciphertext is bound to its note, key version and purpose, so the server can't swap blobs between notes.
-  - Share links for encrypted notes carry the key after `#`, which browsers never send to the server.
-  - Removing someone and rotating the key means they can't read anything written afterwards.
+  - **Encrypted notes can't be shared.** Only the owner can encrypt a note, and only while nobody else has access to it. The encrypt button disappears once a note is shared, and pressing **Share** on an encrypted note first asks you to remove the encryption, which turns it back into a normal note.
+  - **Decrypt** (owner only) removes the encryption at any time; the note goes back to the normal collaboration server.
+  - Resetting the PIN creates a new identity key, so notes encrypted with the old one can't be read anymore. Decrypt anything you want to keep first.
+  - Notes encrypted under the earlier scheme (a random key per note, wrapped for each member) are moved automatically the next time their owner opens them: unshared notes are re-encrypted with the owner's key, and shared ones have their encryption removed.
 - **JWT sessions with instant revocation**: logging out puts the token on a server-side blocklist (MongoDB TTL index), so a stolen token stops working immediately.
 - **Google sign-in** and **email + password with OTP verification** (Resend).
 - **Rate limiting** on sensitive routes (Upstash Redis).
@@ -174,7 +176,7 @@ graph TD
 ```
 
 - **Plain notes** sync through the collaboration server, which stores the Yjs state in MongoDB and keeps an HTML copy for previews and search. Redis relays updates between server instances.
-- **Encrypted notes** never reach the server as plaintext: the browser encrypts each Yjs update before it leaves, and the server stores and relays ciphertext only.
+- **Encrypted notes** never reach the server as plaintext: the browser encrypts each Yjs update with the owner's derived key before it leaves, and the server stores and relays ciphertext only. They belong to one person, so they skip live cursors and sharing.
 - **The code runner** lives on its own cross-origin-isolated page (`runner.html`), because WebAssembly threads need `SharedArrayBuffer`; isolating the whole app would break Google sign-in.
 
 ---

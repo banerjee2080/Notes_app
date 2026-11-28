@@ -7,7 +7,6 @@ import mongoose from "mongoose";
 import User from "../models/user.model.js";
 import NoteUpdate from "../models/noteUpdate.model.js";
 import { getNoteRole, canManageSharing } from "../collab/noteAccess.js";
-import { isB64 } from "../lib/vaultSecrets.js";
 
 // A note in the shape the frontend stores in IndexedDB.
 const toClientNote = (note, userId) => ({
@@ -19,20 +18,13 @@ const toClientNote = (note, userId) => ({
   is_deleted: note.is_deleted,
   role: getNoteRole(note, userId), // "owner" | "admin" | "editor" | "viewer" for THIS user
   collaborator_ids: note.collaborators.map((c) => String(c.user)), // lets the client list shared notes
-  // End-to-end encryption: the encrypted preview, plus THIS user's wrapped
-  // copy of the note key, so the list can show titles once the PIN is entered.
+  link_access: note.link_access ?? "restricted", // with collaborator_ids: is this note shared?
+  // End-to-end encryption (owner-only): the encrypted preview, so the list
+  // can show the title once the owner's PIN is entered.
   is_encrypted: !!note.is_encrypted,
   key_version: note.key_version ?? 0,
   enc_preview: note.is_encrypted ? (note.enc_preview ?? null) : null,
-  enc_key: note.is_encrypted ? myWrappedKey(note, userId) : null,
 });
-
-function myWrappedKey(note, userId) {
-  const k = (note.enc_keys ?? []).find(
-    (e) => String(e.user) === String(userId) && e.v === note.key_version,
-  );
-  return k ? { v: k.v, epk: k.epk, iv: k.iv, ct: k.ct } : null;
-}
 
 export const syncNotes = async (req, res) => {
   const userId = req.user._id;
@@ -231,14 +223,22 @@ const isValidNoteId = (
   id, // same rule your sync code uses
 ) => typeof id === "string" && id.length > 0 && id.length <= 64;
 
-const ACCESS_FIELDS = "user_id collaborators is_deleted link_access link_role";
+const ACCESS_FIELDS = "user_id collaborators is_deleted link_access link_role is_encrypted";
+
+// Encrypted notes are private to their owner: nobody new can be added until
+// the owner removes the encryption. The client reads `code`.
+const encryptedCantShare = (res) =>
+  res.status(409).json({
+    code: "ENCRYPTED",
+    message: "Remove the encryption before sharing this note",
+  });
 
 // The caller's role on a note. If they have none but the link is set to
 // "anyone", opening it adds them (marked via_link) with the link's role, the
 // way a Google Docs link puts the file in "Shared with me".
 const resolveRole = async (note, userId) => {
   const role = getNoteRole(note, userId);
-  if (role || note.link_access !== "anyone") return role;
+  if (role || note.link_access !== "anyone" || note.is_encrypted) return role;
   await Note.updateOne(
     { _id: note._id, "collaborators.user": { $ne: userId } }, // no duplicate on a double open
     {
@@ -262,7 +262,7 @@ const person = (user) => ({
 // (names and emails); everyone else just sees how the link is set up.
 const sharingState = async (noteId, role) => {
   const note = await Note.findById(noteId)
-    .select("user_id collaborators link_access link_role is_encrypted key_version needs_rotation")
+    .select("user_id collaborators link_access link_role is_encrypted")
     .populate("user_id", "fullName email profilePic")
     .populate("collaborators.user", "fullName email profilePic")
     .lean();
@@ -270,11 +270,7 @@ const sharingState = async (noteId, role) => {
     access: note?.link_access ?? "restricted",
     role: note?.link_role ?? "viewer",
   };
-  const encryption = {
-    encrypted: !!note?.is_encrypted,
-    keyVersion: note?.key_version ?? 0,
-    needsRotation: !!note?.needs_rotation,
-  };
+  const encryption = { encrypted: !!note?.is_encrypted };
   if (!note || !canManageSharing(role)) return { role, canManage: false, link, encryption };
   return {
     role,
@@ -364,7 +360,7 @@ export const getSharing = async (req, res) => {
 // POST /api/notes/:id/share  body: { email, role } → sharingState (owner/admin)
 // Also how an existing collaborator's role gets changed.
 export const shareNote = async (req, res) => {
-  const { email, role = "editor", key } = req.body ?? {}; // role defaults to editor; {} when no JSON body was sent
+  const { email, role = "editor" } = req.body ?? {}; // role defaults to editor; {} when no JSON body was sent
   try {
     if (!isValidNoteId(req.params.id)) {
       return res.status(400).json({ message: "Invalid note id" });
@@ -376,7 +372,7 @@ export const shareNote = async (req, res) => {
         .json({ message: "Email and a valid role are required" });
     }
     const note = await Note.findById(req.params.id).select(
-      "user_id collaborators is_encrypted key_version enc_keys",
+      "user_id collaborators is_encrypted",
     ); // NOT lean: we'll .save() it
     const myRole = getNoteRole(note, req.user._id);
     if (!myRole) {
@@ -388,7 +384,7 @@ export const shareNote = async (req, res) => {
         .json({ message: "Only the owner or an admin can share this note" });
     }
     const target = await User.findOne({ email: email.trim() }) // find the person (same matching as your login)
-      .select("_id +vault")
+      .select("_id")
       .lean();
     if (!target) {
       return res.status(404).json({ message: "No user with that email" });
@@ -400,32 +396,7 @@ export const shareNote = async (req, res) => {
       // already shared with them?
       (c) => String(c.user) === String(target._id),
     );
-    // Encrypted note + new person: they need the note key wrapped for their
-    // public key. Only a browser holding the key can do that, so the first call
-    // answers 409 with their public key and the browser retries with `key`.
-    if (note.is_encrypted && !existing) {
-      if (!target.vault?.publicKey) {
-        return res.status(400).json({
-          message: "They need to set up a notes PIN before joining an encrypted note",
-        });
-      }
-      if (!key || key.v !== note.key_version) {
-        return res.status(409).json({
-          code: "NEEDS_KEY",
-          message: "Encrypted note: wrap the key for this person",
-          userId: String(target._id),
-          publicKey: target.vault.publicKey,
-          keyVersion: note.key_version,
-        });
-      }
-      if (!isB64(key.epk, 80, 100) || !isB64(key.iv, 16, 16) || !isB64(key.ct, 40, 100)) {
-        return res.status(400).json({ message: "Invalid key" });
-      }
-      note.enc_keys = [
-        ...note.enc_keys.filter((k) => String(k.user) !== String(target._id)),
-        { user: target._id, v: key.v, epk: key.epk, iv: key.iv, ct: key.ct },
-      ];
-    }
+    if (note.is_encrypted && !existing) return encryptedCantShare(res);
     if (existing) {
       existing.role = role; // yes → just change the role
       existing.via_link = false; // now on the list in their own right
@@ -447,7 +418,7 @@ export const unshareNote = async (req, res) => {
     if (!isValidNoteId(id) || !mongoose.isValidObjectId(userId)) {
       return res.status(400).json({ message: "Invalid id" });
     }
-    const note = await Note.findById(id).select("user_id collaborators is_encrypted").lean();
+    const note = await Note.findById(id).select("user_id collaborators").lean();
     const myRole = getNoteRole(note, req.user._id);
     const isSelf = String(userId) === String(req.user._id); // caller is removing themselves?
     if (!myRole || (!canManageSharing(myRole) && !isSelf)) {
@@ -455,13 +426,8 @@ export const unshareNote = async (req, res) => {
     }
     await Note.updateOne(
       { _id: id },
-      note.is_encrypted
-        ? {
-            // They may still hold the key, so it gets replaced (needs_rotation).
-            $pull: { collaborators: { user: userId }, enc_keys: { user: userId } },
-            $set: { needs_rotation: true },
-          }
-        : { $pull: { collaborators: { user: userId } } }, // remove matching entries from the array
+      // enc_keys: only notes encrypted under the old per-member scheme have any.
+      { $pull: { collaborators: { user: userId }, enc_keys: { user: userId } } },
     );
     if (isSelf) return res.status(200).json({ left: true });
     res.status(200).json(await sharingState(id, myRole));
@@ -493,21 +459,17 @@ export const updateLinkSharing = async (req, res) => {
         .status(403)
         .json({ message: "Only the owner or an admin can change the link" });
     }
+    if (access === "anyone" && note.is_encrypted) return encryptedCantShare(res);
     const linkUsers = note.collaborators.filter((c) => c.via_link).map((c) => c.user);
     if (access === "restricted") {
       // Turning the link off also removes everyone who only had it via the link.
       await Note.updateOne(
         { _id: note._id },
         {
-          $set: {
-            link_access: access,
-            link_role: role,
-            // Link joiners of an encrypted note hold the key: replace it.
-            ...(note.is_encrypted && linkUsers.length ? { needs_rotation: true } : {}),
-          },
+          $set: { link_access: access, link_role: role },
           $pull: {
             collaborators: { via_link: true },
-            ...(note.is_encrypted ? { enc_keys: { user: { $in: linkUsers } } } : {}),
+            enc_keys: { user: { $in: linkUsers } }, // old per-member scheme only
           },
         },
       );

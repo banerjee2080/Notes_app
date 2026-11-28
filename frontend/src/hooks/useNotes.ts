@@ -56,8 +56,6 @@ export function useNotes(): NotesResult {
       (n) =>
         n.is_encrypted &&
         n.enc_preview &&
-        n.enc_key &&
-        n.enc_key.v === n.enc_preview.v &&
         previews.get(n.id)?.ct !== n.enc_preview.ct,
     );
     if (!stale.length) return;
@@ -65,7 +63,7 @@ export function useNotes(): NotesResult {
       const found = await Promise.all(
         stale.map(async (n) => {
           try {
-            const key = await vault.openNoteKey(n.id, n.enc_key!);
+            const key = await vault.noteKey(n.id);
             if (!key) return null;
             return [n.id, { ...(await decryptPreview(key, n.enc_preview!, n.id)), ct: n.enc_preview!.ct }] as const;
           } catch {

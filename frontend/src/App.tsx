@@ -31,8 +31,7 @@ interface ModalLocationState {
 const RETURN_KEY = "returnTo";
 
 // A logged-out visitor on a note link: remember where they were heading so
-// signing in takes them to the note instead of the home page. The #fragment
-// is kept: an encrypted note's link carries its key there.
+// signing in takes them to the note instead of the home page.
 const ToLogin = () => {
   const { pathname, hash } = useLocation();
   useEffect(() => {

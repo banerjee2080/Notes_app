@@ -7,7 +7,7 @@ import { deleteCollabCache } from "./collabCache";
 // existing install doesn't keep carrying a derived key around in IndexedDB.
 const LEGACY_META_PREFIXES = ["vaultKey_", "vaultCheck_", "pinConfigured_"];
 
-/** Offline copy of an encrypted note: its whole Yjs state, encrypted with the note key. */
+/** Offline copy of an encrypted note: its whole Yjs state, encrypted with the owner's note key. */
 export interface EncDocEntry extends EncBlob {
   id: string;
 }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import api from "../lib/axios";
-import { errorStatus } from "../lib/errors";
+import { errorBody, errorStatus } from "../lib/errors";
 import { localDB } from "../lib/db";
 import {
   decryptBytes,
@@ -10,21 +10,18 @@ import {
   encryptPreview,
   toB64,
   randomBytes,
+  unwrapLegacyNoteKey,
   type EncBlob,
   type WrappedNoteKey,
 } from "../lib/crypto";
-import {
-  healMissingKeys,
-  keyFromFragment,
-  previewOf,
-  rotateNoteKey,
-  saveOwnKey,
-} from "../lib/noteKeys";
+import { encryptDoc, previewOf } from "../lib/encryptedNotes";
 import { useVaultStore } from "../stores/useVaultStore";
 import { COLLAB_URL, type CollabSession, type CollabStatus } from "./useCollabNote";
 import type { NoteRole } from "../types/notes";
 
-// Live editing of an end-to-end encrypted note.
+// Live editing of an end-to-end encrypted note. Only its owner can open one:
+// the key is derived from their identity key (unlocked with the PIN) and the
+// note id, so there is no key to fetch, store or share.
 //
 // The server can't read or merge Yjs updates, so this hook does what
 // Hocuspocus normally does on the server:
@@ -32,8 +29,8 @@ import type { NoteRole } from "../types/notes";
 //   shadow  - what the server is known to have (snapshot + numbered updates)
 // Local edits are queued, merged, encrypted with the note key and sent as
 // stateless messages on the "enc:<id>" channel. The server numbers them
-// (seq), stores them and rebroadcasts them; everyone, the sender included,
-// decrypts and applies them. After a reconnect the client re-sends
+// (seq), stores them and rebroadcasts them; every device of the owner, the
+// sender included, decrypts and applies them. After a reconnect the client re-sends
 // "everything in ydoc the shadow doesn't have", which covers offline edits
 // and anything lost in flight. Yjs merges are idempotent, so duplicates
 // are harmless.
@@ -47,9 +44,9 @@ interface EncState {
   snapshot: (EncBlob & { upto: number }) | null;
   snapshotUpto: number;
   updates: (EncBlob & { seq: number })[];
-  myKey: WrappedNoteKey | null;
-  needsRotation: boolean;
-  missingKeys: number;
+  /** Old scheme only: this user's wrapped copy of a random note key. */
+  legacyKey: WrappedNoteKey | null;
+  shared: boolean;
 }
 
 type Message =
@@ -71,12 +68,11 @@ const own = (u: Uint8Array) => new Uint8Array(u);
 
 interface Options {
   enabled: boolean;
-  /** This user's wrapped key from the local note row: lets the note open offline. */
-  cachedKey: WrappedNoteKey | null | undefined;
-  myUserId: string;
+  /** The server says this note isn't encrypted (anymore): re-open it as a normal one. */
+  onDecrypted?: () => void;
 }
 
-export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId }: Options) {
+export function useEncryptedNote(noteId: string, { enabled, onDecrypted }: Options) {
   const privateKey = useVaultStore((s) => s.privateKey);
   const [session, setSession] = useState<CollabSession | null>(null);
   const [status, setStatus] = useState<CollabStatus>("connecting");
@@ -84,11 +80,13 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
   const [role, setRole] = useState<NoteRole | null>(null);
   const [accessLost, setAccessLost] = useState(false);
   const [keyState, setKeyState] = useState<KeyState>("loading");
-  const [noteKey, setNoteKey] = useState<{ key: CryptoKey; version: number } | null>(null);
-  const rotateRef = useRef<(() => Promise<void>) | null>(null);
-  const cachedKeyRef = useRef(cachedKey);
+  // A note from the old scheme that is shared: it can't stay encrypted, and
+  // the page removes the encryption (see NotePage).
+  const [legacyShared, setLegacyShared] = useState(false);
+  const releaseRef = useRef<(() => Promise<void>) | null>(null);
+  const onDecryptedRef = useRef(onDecrypted);
   useEffect(() => {
-    cachedKeyRef.current = cachedKey;
+    onDecryptedRef.current = onDecrypted;
   });
 
   useEffect(() => {
@@ -100,10 +98,14 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
     }
 
     let destroyed = false;
-    const vault = useVaultStore.getState();
+    let gone = false; // the encryption was removed: nothing more to send or save
+    // This user's key for the note. Right for the owner; anyone else's fails
+    // to decrypt and ends in "no-key".
+    const ownerKey = useVaultStore.getState().noteKey(noteId);
     const ydoc = new Y.Doc();
     let shadow = new Y.Doc();
     let key: CryptoKey | null = null;
+    let legacy = false; // `key` is an old random note key, not ownerKey
     let version = 0;
     let myRole: NoteRole | null = null;
     let contiguous = 0; // every seq <= this has been applied
@@ -133,8 +135,18 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
     const adoptKey = (k: CryptoKey, v: number) => {
       key = k;
       version = v;
-      vault.rememberNoteKey(noteId, v, k);
-      setNoteKey({ key: k, version: v });
+    };
+
+    const restartShadow = () => {
+      shadow = new Y.Doc();
+      contiguous = 0;
+      aheadOfContiguous.clear();
+    };
+
+    const release = async () => {
+      gone = true;
+      window.clearTimeout(saveTimer);
+      await localDB.encDocs.delete(noteId).catch(() => {});
     };
 
     const markSeq = (seq: number) => {
@@ -153,46 +165,39 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
 
     // ---- offline copy (encrypted) ----
     const saveLocal = async () => {
-      if (!key) return;
+      if (!key || gone) return;
       const blob = await encryptBytes(key, own(Y.encodeStateAsUpdate(ydoc)), noteId, version, "snapshot");
       await localDB.encDocs.put({ id: noteId, ...blob });
     };
 
     const loadLocal = async () => {
-      const wrapped = cachedKeyRef.current;
-      if (!wrapped) return;
-      const k = await vault.openNoteKey(noteId, wrapped);
-      const cache = await localDB.encDocs.get(noteId);
-      if (!k || destroyed) return;
-      if (cache && cache.v === wrapped.v) {
+      const [cache, k] = await Promise.all([localDB.encDocs.get(noteId), ownerKey]);
+      if (!cache || !k || destroyed || key) return;
+      try {
         Y.applyUpdate(ydoc, await decryptBytes(k, cache, noteId, "snapshot"), LOCAL_CACHE);
+      } catch {
+        return; // saved under another key (old scheme, or the PIN was reset)
       }
-      if (!key) {
-        adoptKey(k, wrapped.v);
-        setKeyState("ready");
-        if (cache) setSeeded(true);
-      }
+      adoptKey(k, cache.v);
+      setKeyState("ready");
+      setSeeded(true);
     };
 
     // ---- the key for the server's current version ----
     const establishKey = async (data: EncState): Promise<boolean> => {
-      let k = data.myKey ? await vault.openNoteKey(noteId, data.myKey) : null;
-      if (!k) {
-        // Arrived through a share link: the key is in the URL fragment.
-        const fromLink = await keyFromFragment(location.hash);
-        if (fromLink && fromLink.version === data.keyVersion) {
-          if (data.snapshot) {
-            // Wrong key → AES-GCM refuses → we never store a bad copy.
-            await decryptBytes(fromLink.key, data.snapshot, noteId, "snapshot");
-          }
-          k = fromLink.key;
-          const publicKey = useVaultStore.getState().publicKey;
-          if (publicKey) await saveOwnKey(noteId, k, data.keyVersion, myUserId, publicKey);
-        }
+      let k: CryptoKey | null = null;
+      if (data.legacyKey) {
+        k = await unwrapLegacyNoteKey(data.legacyKey, privateKey, noteId).catch(() => null);
       }
-      if (location.hash.includes("k=")) {
-        // Keep the key out of history, screenshots and bookmarks.
-        history.replaceState(history.state, "", location.pathname + location.search);
+      legacy = !!k;
+      k ??= await ownerKey;
+      if (k && data.snapshot) {
+        // Wrong key (not the owner, or the PIN was reset since): AES-GCM refuses.
+        const fits = await decryptBytes(k, data.snapshot, noteId, "snapshot").then(
+          () => true,
+          () => false,
+        );
+        if (!fits) k = null;
       }
       if (!k) {
         setKeyState("no-key");
@@ -205,22 +210,29 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
 
     // ---- catch up with the server ----
     const loadFromServer = async (since: number): Promise<void> => {
-      const { data } = await api.get<EncState>(`/notes/${noteId}/enc`, { params: { since } });
+      if (gone) return;
+      let data: EncState;
+      try {
+        ({ data } = await api.get<EncState>(`/notes/${noteId}/enc`, { params: { since } }));
+      } catch (e) {
+        if (errorBody<{ code?: string }>(e)?.code !== "NOT_ENCRYPTED") throw e;
+        // The encryption was removed on another device.
+        await release();
+        if (!destroyed) onDecryptedRef.current?.();
+        return;
+      }
       if (destroyed) return;
       myRole = data.role;
       setRole(data.role);
       setAccessLost(false);
 
       if (!key || data.keyVersion !== version) {
-        const rekeyed = !!key && since > 0;
-        if (!(await establishKey(data))) return;
-        if (rekeyed) {
+        if (since > 0) {
           // New key = brand new snapshot + update log. Start the shadow over.
-          shadow = new Y.Doc();
-          contiguous = 0;
-          aheadOfContiguous.clear();
+          restartShadow();
           return loadFromServer(0);
         }
+        if (!(await establishKey(data))) return;
       }
 
       if (data.snapshot) {
@@ -239,10 +251,12 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
       setSeeded(true);
       scheduleSave();
 
-      if (!maintained && (data.role === "owner" || data.role === "admin")) {
+      // A note from the old scheme: the owner's browser moves it on. Unshared
+      // notes go to the owner's key; shared ones can't stay encrypted at all.
+      if (legacy && !maintained && data.role === "owner") {
         maintained = true;
-        if (data.needsRotation) void serial(rotate);
-        else if (data.missingKeys > 0) void healMissingKeys(noteId, key!, version).catch(() => {});
+        if (data.shared) setLegacyShared(true);
+        else void serial(migrate);
       }
     };
 
@@ -278,7 +292,7 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
     };
 
     const flush = async () => {
-      if (!connected || !caughtUp || !key || myRole === "viewer" || outbox.length === 0) return;
+      if (gone || !connected || !caughtUp || !key || myRole === "viewer" || outbox.length === 0) return;
       const update = Y.mergeUpdates(outbox);
       outbox = [];
       const blob = await encryptBytes(key, own(update), noteId, version, "update");
@@ -288,7 +302,7 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
     };
 
     const compact = async () => {
-      if (!key || myRole === "viewer") return;
+      if (gone || !key || myRole === "viewer") return;
       const upto = contiguous;
       if (upto - snapshotUpto < COMPACT_EVERY) return;
       const blob = await encryptBytes(key, own(Y.encodeStateAsUpdate(shadow)), noteId, version, "snapshot");
@@ -337,7 +351,7 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
     };
 
     const savePreview = async () => {
-      if (!key || myRole === "viewer") return;
+      if (gone || !key || myRole === "viewer") return;
       const blob = await encryptPreview(key, previewOf(ydoc), noteId, version);
       await localDB.notes.update(noteId, { enc_preview: blob, updated_at: new Date().toISOString() });
       await api.put(`/notes/${noteId}/enc/preview`, blob).catch(() => {}); // offline: next edit retries
@@ -354,19 +368,29 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
     };
     ydoc.on("update", onLocalUpdate);
 
-    // ---- replacing the key (someone lost access) ----
-    const rotate = async () => {
-      if (!key || (myRole !== "owner" && myRole !== "admin")) return;
-      const r = await rotateNoteKey(noteId, ydoc, version);
-      adoptKey(r.noteKey, r.version);
-      shadow = new Y.Doc();
-      contiguous = 0;
-      aheadOfContiguous.clear();
+    // ---- old scheme → the owner's key ----
+    const migrate = async () => {
+      const k = await ownerKey;
+      if (!key || !k || !legacy || gone) return;
+      const v = version + 1;
+      await api.post(`/notes/${noteId}/enc/migrate`, {
+        fromVersion: version,
+        ...(await encryptDoc(k, ydoc, noteId, v)),
+      });
+      legacy = false;
+      adoptKey(k, v);
+      restartShadow();
       await loadFromServer(0); // our own new snapshot
-      provider.sendStateless(JSON.stringify({ t: "rekeyed" }));
+      if (connected) provider.sendStateless(JSON.stringify({ t: "rekeyed" }));
       scheduleSave();
     };
-    rotateRef.current = () => serial(rotate).then(() => undefined);
+
+    // The page removed the encryption: tell this user's other devices, and
+    // drop the encrypted offline copy.
+    releaseRef.current = async () => {
+      if (connected) provider.sendStateless(JSON.stringify({ t: "rekeyed" }));
+      await release();
+    };
 
     // ---- the relay connection ----
     // The provider's own Y.Doc stays empty forever: the real one never
@@ -422,13 +446,13 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
 
     return () => {
       destroyed = true;
-      rotateRef.current = null;
+      releaseRef.current = null;
       [pushTimer, saveTimer, previewTimer, retryTimer, hiddenTimer].forEach((t) => window.clearTimeout(t));
       document.removeEventListener("visibilitychange", onVisibilityChange);
       ydoc.off("update", onLocalUpdate);
       // Last unsent edits: encrypt + send, save the offline copy, then close.
       const pending = outbox.length && key && connected && myRole !== "viewer";
-      const lastKey = key;
+      const lastKey = gone ? null : key;
       const finish = async () => {
         if (pending && lastKey) {
           const blob = await encryptBytes(lastKey, own(Y.mergeUpdates(outbox)), noteId, version, "update");
@@ -452,9 +476,9 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
       setAccessLost(false);
       setStatus("connecting");
       setKeyState("loading");
-      setNoteKey(null);
+      setLegacyShared(false);
     };
-  }, [noteId, enabled, privateKey, myUserId]);
+  }, [noteId, enabled, privateKey]);
 
   return {
     session,
@@ -463,8 +487,8 @@ export function useEncryptedNote(noteId: string, { enabled, cachedKey, myUserId 
     role,
     accessLost,
     keyState,
-    noteKey,
-    /** Owner/admin: replace the note key now (after removing someone). */
-    rotate: () => rotateRef.current?.() ?? Promise.resolve(),
+    legacyShared,
+    /** Call once the encryption has been removed on the server. */
+    release: () => releaseRef.current?.() ?? Promise.resolve(),
   };
 }

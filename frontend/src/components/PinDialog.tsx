@@ -173,7 +173,7 @@ export default function PinDialog({ onClose, onUnlocked }: PinDialogProps) {
         <form onSubmit={submitReset} className="space-y-3">
           <p className="text-xs tok-com">
             <Remark>
-              Resetting deletes your keys. Notes shared with others come back when an owner or admin opens them; notes only you could read stay encrypted forever.
+              Resetting deletes your key. Notes you encrypted with it can never be read again, so remove their encryption first if you still can.
             </Remark>
           </p>
           {!otpSent ? (
