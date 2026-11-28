@@ -163,8 +163,10 @@ app.use("/api/auth", authRoutes);
 app.use("/api/otp", otpRoutes);
 app.use("/api/vault", vaultRoutes);
 
-// Serve the static files from the React frontend build
-if (!isProduction) {
+// Serve the static files from the React frontend build. On Vercel the
+// platform serves frontend/dist itself; on any other host (local dev, Docker)
+// Express does it.
+if (!isServerless) {
   // Report-Only first: load every page, check the console for violations,
   // then rename this header to Content-Security-Policy to enforce.
   app.use((req, res, next) => {
